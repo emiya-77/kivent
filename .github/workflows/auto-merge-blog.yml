@@ -183,6 +183,7 @@ jobs:
                   "gh", "pr", "merge", number,
                   "--repo", repo,
                   "--squash",
+                  "--admin",
                   "--match-head-commit", head
               ],
               env=owner_env,
