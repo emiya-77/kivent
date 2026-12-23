@@ -1,0 +1,193 @@
+
+name: Secure Blog Auto-Merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check-and-merge:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: blog-auto-merge
+
+    steps:
+      - name: Validate and merge blog changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER_TOKEN: ${{ secrets.OWNER_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          BLOG_PATH: ${{ vars.BLOG_PATH }}
+          ALLOWED_USER: ${{ vars.BLOG_ALLOWED_USER }}
+          ENABLED: ${{ vars.BLOG_AUTO_MERGE_ENABLED }}
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import subprocess
+
+          repo = os.environ["REPO"]
+          number = os.environ["PR_NUMBER"]
+          path = os.environ["BLOG_PATH"]
+          user = os.environ["ALLOWED_USER"].lower()
+          enabled = os.environ["ENABLED"].lower() == "true"
+
+          owner_env = os.environ.copy()
+          owner_env["GH_TOKEN"] = owner_env.pop("OWNER_TOKEN")
+
+          read_env = os.environ.copy()
+          read_env.pop("OWNER_TOKEN", None)
+
+          def api(endpoint):
+              result = subprocess.run(
+                  ["gh", "api", endpoint],
+                  env=read_env,
+                  capture_output=True,
+                  text=True,
+                  check=True
+              )
+              return json.loads(result.stdout)
+
+          def block(reason):
+              print("Auto-merge blocked:", reason)
+
+              if enabled:
+                  subprocess.run(
+                      [
+                          "gh", "pr", "comment", number,
+                          "--repo", repo,
+                          "--body",
+                          "Auto-merge blocked: " + reason
+                          + " Manual owner review required."
+                      ],
+                      env=owner_env,
+                      check=True
+                  )
+
+              raise SystemExit(0)
+
+          if not re.fullmatch(
+              r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*/",
+              path
+          ):
+              raise SystemExit("Invalid blog path configuration.")
+
+          if not user:
+              raise SystemExit("Allowed username is missing.")
+
+          pr = api(f"repos/{repo}/pulls/{number}")
+
+          if pr["state"] != "open" or pr["draft"]:
+              block("Pull request is not ready.")
+
+          if pr["base"]["ref"] != "main":
+              block("Incorrect target branch.")
+
+          if pr["user"]["login"].lower() != user:
+              block("Unauthorized contributor.")
+
+          head_repo = pr["head"].get("repo")
+
+          if not head_repo or head_repo["full_name"] != repo:
+              block("External fork requires review.")
+
+          head = pr["head"]["sha"]
+          base = pr["base"]["sha"]
+
+          if not 1 <= pr["changed_files"] <= 30:
+              block("Unexpected number of changed files.")
+
+          comparison = api(
+              f"repos/{repo}/compare/{base}...{head}"
+          )
+
+          if comparison["merge_base_commit"]["sha"] != base:
+              block("Update the branch with main and try again.")
+
+          files = comparison.get("files", [])
+
+          if len(files) != pr["changed_files"]:
+              block("Could not verify all changed files.")
+
+          if not files:
+              block("No changed files.")
+
+          tree = api(
+              f"repos/{repo}/git/trees/{head}?recursive=1"
+          )
+
+          if tree.get("truncated"):
+              block("Could not verify the complete file tree.")
+
+          entries = {
+              item["path"]: item
+              for item in tree["tree"]
+          }
+
+          allowed_path = re.compile(
+              re.escape(path)
+              + r"(?:[A-Za-z0-9_-]+/)*"
+              + r"[A-Za-z0-9_-]+\.md"
+          )
+
+          for file in files:
+              filename = file["filename"]
+
+              if not allowed_path.fullmatch(filename):
+                  block("Changes outside approved blog files.")
+
+              if file["status"] not in {"added", "modified"}:
+                  block("Deletion or rename requires review.")
+
+              if file.get("previous_filename"):
+                  block("Renamed file requires review.")
+
+              entry = entries.get(filename)
+
+              if (
+                  not entry
+                  or entry["type"] != "blob"
+                  or entry["mode"] != "100644"
+              ):
+                  block("Unsupported file type.")
+
+              if not 1 <= entry.get("size", 0) <= 524288:
+                  block("Invalid blog file size.")
+
+          latest = api(f"repos/{repo}/pulls/{number}")
+
+          if (
+              latest["head"]["sha"] != head
+              or latest["base"]["sha"] != base
+              or latest["base"]["ref"] != "main"
+              or latest["state"] != "open"
+              or latest["draft"]
+          ):
+              block("Pull request changed during validation.")
+
+          if not enabled:
+              print("Validation passed. Dry-run mode: no merge.")
+              raise SystemExit(0)
+
+          subprocess.run(
+              [
+                  "gh", "pr", "merge", number,
+                  "--repo", repo,
+                  "--squash",
+                  "--match-head-commit", head
+              ],
+              env=owner_env,
+              check=True
+          )
+
+          print("Blog pull request successfully merged.")
+          PY
