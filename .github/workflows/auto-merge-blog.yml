@@ -1,0 +1,49 @@
+name: Auto-Merge Blog Posts Only
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-and-merge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check changed files and auto-merge if blog-only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # 👇 Change this to your exact blog folder path (keep the trailing slash)
+          BLOG_PATH: "src/content/blog/"
+        run: |
+          CHANGED_FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+
+          # Check if any file is outside BLOG_PATH
+          OUTSIDE_BLOG=$(echo "$CHANGED_FILES" | grep -v "^${BLOG_PATH}" || true)
+
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "No files changed."
+            exit 0
+          fi
+
+          if [ -z "$OUTSIDE_BLOG" ]; then
+            echo "✅ All changes are strictly inside $BLOG_PATH. Merging..."
+            gh pr merge "$PR_NUMBER" --squash --auto || gh pr merge "$PR_NUMBER" --squash
+          else
+            echo "⛔ Blocked: Changes detected outside $BLOG_PATH:"
+            echo "$OUTSIDE_BLOG"
+            gh pr comment "$PR_NUMBER" --body "⛔ **Auto-merge blocked:** This PR modifies files outside \`$BLOG_PATH\`. Manual owner review required."
+            exit 1
+          fi
